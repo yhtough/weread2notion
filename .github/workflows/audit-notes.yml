@@ -1,0 +1,133 @@
+name: Audit and repair notes
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency: weread-notes-audit
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -q .
+      - name: Compare and append missing notes
+        env:
+          WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_PAGE: ${{ secrets.NOTION_PAGE }}
+        shell: python
+        run: |
+          import contextlib, io, logging, time, unicodedata
+          from collections import Counter, defaultdict
+          from weread2notion import cli as c
+          
+          logging.disable(logging.CRITICAL)
+          stats = Counter()
+          phase = 'configuration'
+          
+          def pages(fetch):
+              args = {'page_size': 100}
+              while True:
+                  time.sleep(.36)
+                  r = fetch(**args)
+                  yield from r['results']
+                  if not r.get('has_more'):
+                      return
+                  args['start_cursor'] = r['next_cursor']
+          
+          def plain(parts):
+              return ''.join(p['plain_text'] for p in parts)
+          
+          def norm(text):
+              return unicodedata.normalize('NFC', text.replace('\r\n','\n')).strip()
+          
+          def existing(pid):
+              return Counter(norm(plain(b['callout']['rich_text'])) for b in pages(
+                  lambda **kw: c.client.blocks.children.list(block_id=pid, **kw))
+                  if b['type'] == 'callout' and not b.get('in_trash'))
+          
+          def run():
+              global phase
+              s = c.validate_secret_inputs()
+              c.client = c.Client(auth=s['notion_token'], notion_version=c.NOTION_VERSION)
+              c.weread = c.WeReadGatewayClient(s['weread_api_key'])
+              c.data_source_id = c.resolve_data_source_id(c.extract_notion_id())
+              phase = 'database'
+              index = defaultdict(list)
+              for p in pages(c.query_data_source):
+                  prop = p['properties']['BookId']
+                  index[plain(prop[prop['type']]).strip()].append(p['id'])
+              seen = set()
+              phase = 'notebooks'
+              for entry in c.get_notebooklist():
+                  book = entry.get('book') or entry
+                  bid = str(book.get('bookId') or '')
+                  if not bid or bid in seen or bid.startswith(c.MP_PSEUDO_BOOK_PREFIX):
+                      stats['skipped'] += 1
+                      continue
+                  seen.add(bid)
+                  stats['books'] += 1
+                  if len(index[bid]) != 1:
+                      stats['ambiguous_pages'] += 1
+                      continue
+                  pid = index[bid][0]
+                  phase = 'source'
+                  marks = c.get_bookmark_list(bid)
+                  summaries, thoughts = c.get_review_list(bid)
+                  stats['highlights'] += len(marks)
+                  stats['thoughts'] += len(thoughts)
+                  stats['reviews'] += len(summaries)
+                  for field in ('noteCount','bookmarkCount','reviewCount'):
+                      if isinstance(entry.get(field), int):
+                          stats[field] += entry[field]
+                  items = [(m.get('markText'),c.BOOKMARK_CALLOUT_ICON) for m in marks]
+                  items += [(m.get('markText'),c.NOTE_CALLOUT_ICON) for m in thoughts]
+                  items += [(m['review'].get('content'),c.NOTE_CALLOUT_ICON) for m in summaries]
+                  phase = 'read'
+                  old = existing(pid)
+                  stats['before'] += sum(old.values())
+                  expected = Counter()
+                  add = []
+                  for text, icon in items:
+                      if not text or not norm(text):
+                          stats['empty'] += 1
+                          continue
+                      for offset in range(0,len(text),2000):
+                          part = text[offset:offset+2000]
+                          key = norm(part)
+                          if not key:
+                              continue
+                          expected[key] += 1
+                          if expected[key] > old[key]:
+                              add.append(c.get_callout(part,icon=icon))
+                  stats['expected'] += sum(expected.values())
+                  stats['extra'] += sum((old-expected).values())
+                  if add:
+                      stats['affected_books'] += 1
+                      phase = 'append'
+                      for i in range(0,len(add),40):
+                          time.sleep(.5)
+                          batch = add[i:i+40]
+                          c.client.blocks.children.append(block_id=pid,children=batch)
+                          stats['added'] += len(batch)
+                      phase = 'verify'
+                      time.sleep(1)
+                      old = existing(pid)
+                  stats['after'] += sum(old.values())
+                  stats['missing'] += sum((expected-old).values())
+          
+          try:
+              with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                  run()
+          except Exception as e:
+              print('Audit stopped:', phase, type(e).__name__, 'books processed:',stats['books'])
+              raise SystemExit(1)
+          print('Audit totals:', dict(stats))
+          if stats['missing'] or stats['ambiguous_pages'] or not stats['books']:
+              raise SystemExit(1)
