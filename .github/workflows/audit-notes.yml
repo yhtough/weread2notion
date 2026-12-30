@@ -1,5 +1,11 @@
 name: Audit and repair notes
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      repair:
+        description: Append missing highlights after comparison
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency: weread-notes-audit
@@ -18,6 +24,7 @@ jobs:
       - run: python -m pip install -q .
       - name: Compare and append missing notes
         env:
+          REPAIR: ${{ inputs.repair }}
           WEREAD_API_KEY: ${{ secrets.WEREAD_API_KEY }}
           NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
           NOTION_PAGE: ${{ secrets.NOTION_PAGE }}
@@ -28,6 +35,8 @@ jobs:
           from weread2notion import cli as c
           
           logging.disable(logging.CRITICAL)
+          import os
+          rows = []
           stats = Counter()
           phase = 'configuration'
           
@@ -65,7 +74,7 @@ jobs:
                   index[plain(prop[prop['type']]).strip()].append(p['id'])
               seen = set()
               phase = 'notebooks'
-              for entry in c.get_notebooklist():
+              for entry in reversed(c.get_notebooklist()):
                   book = entry.get('book') or entry
                   bid = str(book.get('bookId') or '')
                   if not bid or bid in seen or bid.startswith(c.MP_PSEUDO_BOOK_PREFIX):
@@ -80,6 +89,7 @@ jobs:
                   phase = 'source'
                   marks = c.get_bookmark_list(bid)
                   summaries, thoughts = c.get_review_list(bid)
+                  rows.append((len(marks),len(summaries),int(entry.get('bookmarkCount') or 0)))
                   stats['highlights'] += len(marks)
                   stats['thoughts'] += len(thoughts)
                   stats['reviews'] += len(summaries)
@@ -108,7 +118,7 @@ jobs:
                               add.append(c.get_callout(part,icon=icon))
                   stats['expected'] += sum(expected.values())
                   stats['extra'] += sum((old-expected).values())
-                  if add:
+                  if add and os.getenv('REPAIR') == 'true':
                       stats['affected_books'] += 1
                       phase = 'append'
                       for i in range(0,len(add),40):
@@ -128,6 +138,7 @@ jobs:
           except Exception as e:
               print('Audit stopped:', phase, type(e).__name__, 'books processed:',stats['books'])
               raise SystemExit(1)
+          print('Counts by descending Sort (highlights, reviews, bookmarks):', rows)
           print('Audit totals:', dict(stats))
           if stats['missing'] or stats['ambiguous_pages'] or not stats['books']:
               raise SystemExit(1)
